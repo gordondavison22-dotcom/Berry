@@ -1,0 +1,278 @@
+/* ============================ FILL THIS IN ============================ */
+const CONFIG = {
+  token: "",                       // BotFather token, e.g. 8875197481:AAH...
+  secret: "change-me-123456",      // any random string, must match setWebhook
+  nopecha: "",                     // NopeCHA free key
+  capsolver: "",                   // optional
+  twocaptcha: "",                  // optional
+  redisUrl: "",                    // optional Upstash REST url
+  redisToken: "",                  // optional Upstash REST token
+  allowedIds: [] as number[],      // empty = anyone
+  maxPerDay: 10,
+  proxy: "",                       // optional host:port
+};
+/* ====================================================================== */
+
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+import { waitUntil } from "@vercel/functions";
+
+export const config = { maxDuration: 300 };
+
+const TG = `https://api.telegram.org/bot${CONFIG.token}`;
+
+/* ------------------------------ redis (optional) ------------------------------ */
+const R_ON = Boolean(CONFIG.redisUrl && CONFIG.redisToken);
+const rcmd = async (...p: (string | number)[]) => {
+  if (!R_ON) return null;
+  const r = await fetch(`${CONFIG.redisUrl}/${p.map(x => encodeURIComponent(String(x))).join("/")}`,
+    { headers: { Authorization: `Bearer ${CONFIG.redisToken}` } });
+  return (await r.json()).result;
+};
+const setNX = async (k: string, v: string, ttl = 900) => (R_ON ? rcmd("SET", k, v, "NX", "EX", ttl) : "OK");
+const rset  = (k: string, v: string, ttl = 86400) => rcmd("SET", k, v, "EX", ttl);
+const rget  = (k: string) => rcmd("GET", k);
+const rdel  = (k: string) => rcmd("DEL", k);
+const rpush = (k: string, v: string) => rcmd("LPUSH", k, v);
+const rincr = (k: string) => rcmd("INCR", k);
+const rexp  = (k: string, t: number) => rcmd("EXPIRE", k, t);
+
+/* ---------------------------------- telegram ---------------------------------- */
+const send = (chat: number | string, text: string) =>
+  fetch(`${TG}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true }) });
+
+const photo = async (chat: number | string, b64: string, caption = "") => {
+  const fd = new FormData();
+  fd.append("chat_id", String(chat)); fd.append("caption", caption);
+  fd.append("photo", new Blob([Buffer.from(b64, "base64")], { type: "image/png" }), "s.png");
+  await fetch(`${TG}/sendPhoto`, { method: "POST", body: fd });
+};
+
+/* ------------------------------------ mail ------------------------------------ */
+const MAIL_HOSTS = ["https://api.mail.tm", "https://api.mail.gw"];
+type Box = { host: string; addr: string; pw: string };
+
+async function mailbox(): Promise<Box> {
+  const host = MAIL_HOSTS[Math.floor(Math.random() * MAIL_HOSTS.length)];
+  const dom = (await (await fetch(`${host}/domains`)).json())["hydra:member"][0].domain;
+  const addr = `${Math.random().toString(36).slice(2, 14)}@${dom}`, pw = "Xy9!zQ7pass";
+  const r = await fetch(`${host}/accounts`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ address: addr, password: pw }) });
+  if (!r.ok) throw new Error("mailbox creation failed");
+  return { host, addr, pw };
+}
+
+async function waitCode(m: Box, ms = 90000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    await new Promise(r => setTimeout(r, 4000));
+    try {
+      const tok = (await (await fetch(`${m.host}/token`, { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address: m.addr, password: m.pw }) })).json()).token;
+      const list = await (await fetch(`${m.host}/messages`, { headers: { Authorization: `Bearer ${tok}` } })).json();
+      for (const msg of list["hydra:member"] ?? []) {
+        const b = await (await fetch(`${m.host}/messages/${msg.id}`,
+          { headers: { Authorization: `Bearer ${tok}` } })).json();
+        const hit = `${b.text ?? ""} ${b.intro ?? ""}`.match(/\b(\d{6})\b/);
+        if (hit) return hit[1];
+      }
+    } catch {}
+  }
+  return null;
+}
+
+/* ----------------------------------- captcha ----------------------------------- */
+async function solveHcaptcha(sitekey: string, url: string): Promise<string | null> {
+  const { nopecha: np, capsolver: cs, twocaptcha: t2 } = CONFIG;
+  if (np) {
+    const s = await (await fetch("https://api.nopecha.com/token", { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key: np, type: "hcaptcha", sitekey, url }) })).json();
+    if (s.data) return s.data;
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 2500));
+      const p = await (await fetch(`https://api.nopecha.com/token?key=${np}&id=${s.id}`)).json();
+      if (p.data) return p.data;
+      if (p.error && p.error !== 14) break;
+    }
+  }
+  if (cs) {
+    const c = await (await fetch("https://api.capsolver.com/createTask", { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ clientKey: cs,
+        task: { type: "HCaptchaTaskProxyLess", websiteURL: url, websiteKey: sitekey } }) })).json();
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 3000));
+      const p = await (await fetch("https://api.capsolver.com/getTaskResult", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clientKey: cs, taskId: c.taskId }) })).json();
+      if (p.status === "ready") return p.solution.gRecaptchaResponse;
+    }
+  }
+  if (t2) {
+    const id = (await (await fetch(`https://2captcha.com/in.php?key=${t2}&method=hcaptcha&sitekey=${sitekey}&pageurl=${encodeURIComponent(url)}&json=1`)).json()).request;
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 5000));
+      const p = await (await fetch(`https://2captcha.com/res.php?key=${t2}&action=get&id=${id}&json=1`)).json();
+      if (p.status === 1) return p.request;
+    }
+  }
+  return null;
+}
+
+/* ----------------------------------- signup ----------------------------------- */
+const SIGNUP = "https://www.instagram.com/accounts/emailsignup/";
+const UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+const WORDS = ["silent","amber","nova","drift","lunar","cedar","vivid","orbit","hazel","quartz","ember","delta","onyx"];
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+async function pick(page: any, sels: string[], ms = 12000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    for (const s of sels) { const el = await page.$(s); if (el) return el; }
+    await sleep(400);
+  }
+  return null;
+}
+const type = async (el: any, t: string) => { await el.click(); await sleep(250); await el.type(t, { delay: 40 + Math.random() * 100 }); };
+
+async function createAccount(chat: number, step: (s: string) => Promise<void>) {
+  const rnd = (a: string[]) => a[Math.floor(Math.random() * a.length)];
+  const id = {
+    username: `${rnd(WORDS)}.${rnd(WORDS)}${Math.floor(Math.random() * 9000 + 100)}`,
+    password: Math.random().toString(36).slice(2, 12) + "!aA7z",
+    month: Math.floor(Math.random() * 12) + 1,
+    day: Math.floor(Math.random() * 28) + 1,
+    year: Math.floor(Math.random() * 17) + 1986,
+  };
+  const fullname = `${id.username.split(".")[0]} ${id.username.split(".")[1].slice(0, 4)}`;
+  const box = await mailbox();
+  const chromium = (await import("@sparticuz/chromium")).default as any;
+  const puppeteer = (await import("puppeteer-core")).default as any;
+  const args = [...chromium.args, "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"];
+  if (CONFIG.proxy) args.push(`--proxy-server=http://${CONFIG.proxy}`);
+  const browser = await puppeteer.launch({ args, executablePath: await chromium.executablePath(),
+    headless: chromium.headless, ignoreHTTPSErrors: true,
+    defaultViewport: { width: 412, height: 915, deviceScaleFactor: 2.6, isMobile: true, hasTouch: true } });
+  const page = await browser.newPage();
+  await page.setUserAgent(UA);
+  const rec: any = { email: box.addr, ...id, fullname, status: "start", at: new Date().toISOString() };
+
+  try {
+    await step("loading signup page");
+    await page.goto(SIGNUP, { waitUntil: "domcontentloaded", timeout: 45000 });
+    await sleep(2500);
+    const tab = await pick(page, ["::-p-text(Sign up with email)"], 4000);
+    if (tab) { await tab.click(); await sleep(1500); }
+
+    const mail = await pick(page, ["input[name=email]", "input[type=email]"], 20000);
+    if (!mail) throw new Error("page did not load");
+    await type(mail, box.addr);
+    await type(await pick(page, ["input[name=pass]", "input[name=password]"]), id.password);
+    await type(await pick(page, ["input[name=username]"]), id.username);
+    const nm = await pick(page, ["input[name=fullName]"], 4000);
+    if (nm) await type(nm, fullname);
+    for (const [l, v] of [["Month", id.month], ["Day", id.day], ["Year", id.year]] as const) {
+      const sel = await pick(page, [`select[title=${l}]`, `select[aria-label=${l}]`], 3000);
+      if (sel) await sel.select(String(v));
+    }
+
+    await step("submitting");
+    await (await pick(page, ["button[type=submit]"])).click();
+    await sleep(6000);
+
+    for (let i = 0; i < 3; i++) {
+      const fr = page.frames().filter((f: any) => (f.url() || "").includes("hcaptcha"));
+      if (!fr.length) break;
+      await step("solving captcha");
+      await photo(chat, (await page.screenshot({ encoding: "base64" })) as string, "captcha");
+      const key = (fr[0].url() || "").match(/sitekey=([\w-]+)/)?.[1];
+      const token = key ? await solveHcaptcha(key, page.url()) : null;
+      if (token) {
+        await page.evaluate((t: string) => document.querySelectorAll(
+          'textarea[name="h-captcha-response"],textarea[name="g-recaptcha-response"]')
+          .forEach((e: any) => { e.value = t; e.dispatchEvent(new Event("input", { bubbles: true })); }), token);
+        await sleep(1200);
+        const btn = await pick(page, ["button[type=submit]"], 4000);
+        if (btn) await btn.click();
+      } else {
+        await fr[0].click("#checkbox").catch(() => {});
+      }
+      await sleep(7000);
+    }
+
+    const codeIn = await pick(page, ["input[name=email_confirmation_code]", "input[placeholder=Code]"], 25000);
+    if (codeIn) {
+      await step("waiting for email code");
+      const code = await waitCode(box);
+      if (!code) throw new Error("no verification code");
+      await type(codeIn, code);
+      await (await pick(page, ["button[type=submit]"])).click();
+      await sleep(6000);
+    }
+
+    rec.status = "created";
+    rec.cookies = (await page.cookies()).map((c: any) => `${c.name}=${c.value}`).join("; ");
+    await photo(chat, (await page.screenshot({ encoding: "base64" })) as string, "final state");
+  } catch (e: any) {
+    rec.status = `error: ${e.message}`;
+    try { await photo(chat, (await page.screenshot({ encoding: "base64" })) as string, "failure"); } catch {}
+  } finally {
+    await browser.close().catch(() => {});
+  }
+  return rec;
+}
+
+/* ------------------------------------ bot ------------------------------------ */
+async function handle(msg: any) {
+  const chat = msg.chat.id;
+  const text = String(msg.text).replace(/@\w+/, "").trim();
+  if (CONFIG.allowedIds.length && !CONFIG.allowedIds.includes(chat)) return send(chat, "Not authorized.");
+
+  if (text === "/start" || text === "/help")
+    return send(chat, "<b>IG signup bot</b>\n/new — create an account\n/status — current step\n/pool — count today");
+  if (text === "/status") return send(chat, `Job: ${(await rget(`job:${chat}`)) ?? "idle"}`);
+  if (text === "/pool") return send(chat, `Made: ${(await rget("made")) ?? 0} / ${CONFIG.maxPerDay}`);
+  if (text === "/id") return send(chat, `Your chat id: <code>${chat}</code>`);
+  if (text !== "/new") return;
+
+  if (await rget(`lock:${chat}`)) return send(chat, "Already running.");
+  await setNX(`lock:${chat}`, "1", 900);
+  const n = Number(await rincr("made")); await rexp("made", 86400);
+  if (n > CONFIG.maxPerDay) { await rdel(`lock:${chat}`); return send(chat, "Daily cap reached."); }
+
+  await send(chat, "Starting. Chrome is booting, ~20s.");
+  try {
+    const rec = await createAccount(chat, async s => { await rset(`job:${chat}`, s); await send(chat, `· ${s}`); });
+    await rpush("accounts", JSON.stringify(rec));
+    rec.status === "created"
+      ? send(chat, `<b>Created</b>\n<code>${rec.email}</code>\n<code>${rec.username}</code>\n<code>${rec.password}</code>\n<b>Change the password.</b>`)
+      : send(chat, `Failed: ${rec.status}`);
+  } catch (e: any) {
+    await send(chat, `Crashed: ${e.message}`);
+  } finally {
+    await rdel(`job:${chat}`); await rdel(`lock:${chat}`);
+  }
+}
+
+/* ---------------------------------- webhook ---------------------------------- */
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  // self-register: open /api/webhook?setup=1 once in a browser
+  if (req.method === "GET" && req.query.setup) {
+    const url = `https://${req.headers.host}/api/webhook`;
+    const r = await (await fetch(
+      `${TG}/setWebhook?url=${encodeURIComponent(url)}&secret_token=${encodeURIComponent(CONFIG.secret)}&drop_pending_updates=true`
+    )).json();
+    return res.status(200).json({ webhook: url, telegram: r });
+  }
+  if (req.method === "GET") return res.status(200).send("alive");
+
+  if (req.headers["x-telegram-bot-api-secret-token"] !== CONFIG.secret) return res.status(401).end();
+  const upd = req.body ?? {}, msg = upd.message;
+  if (!msg?.text) return res.status(200).end();
+  if (!(await setNX(`upd:${upd.update_id}`, "1", 600))) return res.status(200).end();
+
+  waitUntil(handle(msg)).catch(() => {});
+  return res.status(200).end();
+}
